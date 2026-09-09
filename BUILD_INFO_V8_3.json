@@ -1,0 +1,29 @@
+{
+  "checks": {
+    "best_bets_date_filter": true,
+    "upcoming_date_filter": true,
+    "chronological_board": true,
+    "parlay_league_multiselect": true,
+    "parlay_market_multiselect": true,
+    "parlay_date_window": true,
+    "parlay_positive_ev": true,
+    "quality_gate": true,
+    "contradiction_guard": true,
+    "date_priority_penalty": true,
+    "default_min_prob_58": true,
+    "default_min_edge_0": true
+  },
+  "compile": {
+    "game_center.py": "OK",
+    "analytics.py": "OK",
+    "team_models.py": "OK",
+    "autopilot.py": "OK",
+    "stats_sources.py": "OK",
+    "odds_api.py": "OK",
+    "database.py": "OK",
+    "app.py": "OK",
+    "parlay.py": "OK",
+    "streamlit_app.py": "OK",
+    "historical_bootstrap.py": "OK"
+  }
+}

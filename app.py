@@ -348,7 +348,7 @@ with st.sidebar:
     st.caption(f"Cycles: {int(ap.get('cycle_count') or 0)}")
 
 # ---------- FAST DATA CACHE ----------
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def cached_featured(sport, api_key):
     return featured(sport, api_key)
 
@@ -369,7 +369,7 @@ def cached_stat_series(sport, player_name, market, n=20):
     vals, resolved = stat_series(sport, player_name, market, n)
     return [float(v) for v in list(vals)], resolved
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_snapshot(sport):
     return read_sql("""SELECT * FROM market_snapshots WHERE sport=? AND captured_at=
       (SELECT MAX(captured_at) FROM market_snapshots WHERE sport=?)""",(sport,sport))
@@ -416,22 +416,49 @@ def cache(s):
     return cached_snapshot(s).copy()
 
 def refresh():
-    """Refresh all supported team-market leagues regardless of sidebar filter."""
+    """Credit-safe refresh: one region, cached fallback, and no repeated calls after quota exhaustion."""
     frames=[];errs=[]
+
+    if not quota_allows_request():
+        q=get_quota_status()
+        errs.append(
+            f"Credit Saver: live odds requests paused (remaining={q.get('remaining')}). "
+            "Showing newest cached lines."
+        )
+        for s in CORE_SPORTS:
+            d=cache(s)
+            if len(d):
+                frames.append(d)
+        return pd.concat(frames,ignore_index=True) if frames else pd.DataFrame(),errs
+
     for s in CORE_SPORTS:
         try:
             d,_=cached_featured(s,KEY)
             if len(d):
                 append_df("market_snapshots",d)
                 frames.append(d)
-            sc,_=cached_scores(s,KEY)
-            if len(sc):
-                upsert_results(sc)
+            # Scores are useful, but do not spend additional requests after quota state becomes blocked.
+            if quota_allows_request(reserve=1):
+                sc,_=cached_scores(s,KEY)
+                if len(sc):
+                    upsert_results(sc)
+        except OddsAPIQuotaError as e:
+            errs.append(f"{s}: {e}")
+            d=cache(s)
+            if len(d):
+                frames.append(d)
+            # Once blocked, do not attempt remaining leagues in this refresh.
+            for rs in CORE_SPORTS[CORE_SPORTS.index(s)+1:]:
+                rd=cache(rs)
+                if len(rd):
+                    frames.append(rd)
+            break
         except Exception as e:
             errs.append(f"{s}: {e}")
             d=cache(s)
             if len(d):
                 frames.append(d)
+
     return pd.concat(frames,ignore_index=True) if frames else pd.DataFrame(),errs
 
 def score_props(pc,namefilter=None):
@@ -505,13 +532,57 @@ def game_datetime_label(value):
     return f"{d} • {t}"
 
 def future_only(df):
-    """Parlays must use games that have not started yet."""
+    """Keep only not-yet-started games and sort nearest kickoff/tip/puck-drop first."""
     if df is None or df.empty or "commence_time" not in df.columns:
         return df
     x=df.copy()
-    ts=pd.to_datetime(x["commence_time"],utc=True,errors="coerce")
+    x["_start_time"]=pd.to_datetime(x["commence_time"],utc=True,errors="coerce")
     now=pd.Timestamp.now(tz="UTC")
-    return x[ts.notna() & (ts>now)].copy()
+    x=x[x["_start_time"].notna() & (x["_start_time"]>now)].copy()
+    sort_cols=["_start_time"]
+    ascending=[True]
+    for c in ("model_prob","edge"):
+        if c in x.columns:
+            sort_cols.append(c); ascending.append(False)
+    x=x.sort_values(sort_cols,ascending=ascending,na_position="last")
+    return x.drop(columns=["_start_time"],errors="ignore")
+
+def date_window(df, window="Next 7 days", include_live_grace=False):
+    """Filter around the current date while preserving true timestamps for chronological display."""
+    if df is None or df.empty or "commence_time" not in df.columns:
+        return df
+    x=df.copy()
+    x["_start_time"]=pd.to_datetime(x["commence_time"],utc=True,errors="coerce")
+    now=pd.Timestamp.now(tz="UTC")
+    lower=now-pd.Timedelta(hours=3) if include_live_grace else now
+    x=x[x["_start_time"].notna() & (x["_start_time"]>=lower)].copy()
+    days_map={"Today":1,"Next 3 days":3,"Next 7 days":7,"Next 14 days":14,"Next 30 days":30}
+    if window in days_map:
+        if window=="Today":
+            local=x["_start_time"].dt.tz_convert(APP_TIMEZONE)
+            today=pd.Timestamp.now(tz=APP_TIMEZONE).date()
+            x=x[local.dt.date==today].copy()
+        else:
+            x=x[x["_start_time"] <= now+pd.Timedelta(days=days_map[window])].copy()
+    sort_cols=["_start_time"]
+    ascending=[True]
+    for c in ("model_prob","edge"):
+        if c in x.columns:
+            sort_cols.append(c); ascending.append(False)
+    x=x.sort_values(sort_cols,ascending=ascending,na_position="last")
+    return x.drop(columns=["_start_time"],errors="ignore")
+
+def chronological_games(df):
+    """Never let a game months away appear ahead of a nearer upcoming game."""
+    if df is None or df.empty or "commence_time" not in df.columns:
+        return df
+    x=df.copy()
+    x["_start_time"]=pd.to_datetime(x["commence_time"],utc=True,errors="coerce")
+    now=pd.Timestamp.now(tz="UTC")
+    # Keep live/recently-started games for the board, then future games.
+    x=x[x["_start_time"].notna() & (x["_start_time"]>=now-pd.Timedelta(hours=4))].copy()
+    x=x.sort_values(["_start_time","sport","away_team","home_team"],ascending=True,na_position="last")
+    return x.drop(columns=["_start_time"],errors="ignore")
 
 # ---------- SHARED UI ----------
 def grade_class(g):
@@ -541,7 +612,7 @@ def betting_filter_bar(df, key_prefix="marketfilter"):
     if df is None or len(df) == 0:
         return df
 
-    c1,c2,c3=st.columns([1.1,1.5,1.4])
+    c1,c2,c3,c4=st.columns([1.0,1.25,1.05,1.05])
 
     with c1:
         league_choice=st.segmented_control(
@@ -568,6 +639,14 @@ def betting_filter_bar(df, key_prefix="marketfilter"):
             disabled=market_choice not in ("All","Total")
         )
 
+    with c4:
+        date_choice=st.selectbox(
+            "Game dates",
+            ["Today","Next 3 days","Next 7 days","Next 14 days","Next 30 days","All upcoming"],
+            index=2,
+            key=f"{key_prefix}_dates"
+        )
+
     out=df
 
     if league_choice and league_choice!="All" and "sport" in out.columns:
@@ -583,7 +662,8 @@ def betting_filter_bar(df, key_prefix="marketfilter"):
         side_match=out["selection"].astype(str).str.lower().str.startswith(total_side.lower())
         out=out[(~is_total) | side_match]
 
-    st.caption(f"Showing {len(out):,} of {len(df):,} available betting opportunities.")
+    out=date_window(out,date_choice,include_live_grace=True)
+    st.caption(f"Showing {len(out):,} of {len(df):,} available betting opportunities • nearest games first.")
     return out
 
 def metric_cards():
@@ -648,7 +728,7 @@ def market_table(df):
     q["Odds"]=q.best_price.apply(fmt_odds)
     cols=["commence_time","away_team","home_team","market","selection","line","Odds","best_book",
           "AI Probability %","Market %","Edge %","EV %","confidence"]
-    st.dataframe(q[cols].sort_values(["AI Probability %","Edge %"],ascending=False),
+    st.dataframe(q[cols].sort_values(["Model %","Edge %"],ascending=False),
                  use_container_width=True,hide_index=True,height=520)
 
 def filter_bar(df,key):
@@ -767,7 +847,8 @@ def game_market_board(df,keyprefix="board",limit=16,display_market=None):
                               "Spread" if "spread" in available else
                               "Total" if "total" in available else "Moneyline"))
 
-    evs=df[["event_id","sport","away_team","home_team","commence_time"]].drop_duplicates("event_id").head(limit)
+    ordered=chronological_games(df)
+    evs=ordered[["event_id","sport","away_team","home_team","commence_time"]].drop_duplicates("event_id").head(limit)
     _board_sport=str(evs.iloc[0].sport) if len(evs) else ""
     _market_label=("Run Line" if market=="Spread" and _board_sport=="MLB" else
                    "Puck Line" if market=="Spread" and _board_sport=="NHL" else
@@ -894,7 +975,8 @@ def open_game(event_id):
 def game_buttons(df,keyprefix):
     if df is None or df.empty:
         return
-    evs=df[["event_id","sport","away_team","home_team","commence_time"]].drop_duplicates("event_id")
+    ordered=chronological_games(df)
+    evs=ordered[["event_id","sport","away_team","home_team","commence_time"]].drop_duplicates("event_id")
     st.markdown('<div class="small-muted">CLICK A GAME TO OPEN FULL MATCHUP ANALYSIS</div>',unsafe_allow_html=True)
     cols=st.columns(3)
     for i,(_,r) in enumerate(evs.head(12).iterrows()):
@@ -960,6 +1042,7 @@ def league_market_fragment(sport, team_json):
         )
 
     d=cached_market_view(team_json,sport,league_market).copy()
+    d=chronological_games(d)
 
     if total_side!="Both" and len(d):
         is_total=d.market.astype(str).eq("Total")
@@ -1012,10 +1095,7 @@ def friendly_market_name(value):
 
 
 def ensure_live_league(sport):
-    """Immediately hydrate a league when its page is opened and no live rows are loaded."""
-    if not KEY:
-        return False, "API key is not connected."
-
+    """Hydrate a league once; prefer local cache and never hammer the API when quota is blocked."""
     current=st.session_state.raw
     has_current=(
         current is not None and len(current) and "sport" in current.columns
@@ -1024,40 +1104,41 @@ def ensure_live_league(sport):
     if has_current:
         return False, None
 
+    # First try persistent cached sportsbook lines.
+    cached=cache(sport)
+    if cached is not None and len(cached):
+        other=current if current is not None and len(current) else pd.DataFrame()
+        st.session_state.raw=pd.concat([other,cached],ignore_index=True,sort=False) if len(other) else cached.copy()
+        return True, None
+
+    if not KEY:
+        return False, "API key is not connected."
+
+    if not quota_allows_request():
+        q=get_quota_status()
+        return False, (
+            f"Credit Saver is active because the Odds API quota is unavailable "
+            f"(remaining={q.get('remaining')}). No cached {sport} lines exist yet."
+        )
+
     try:
-        # Bypass stale Streamlit cache on first hydration of a newly added league.
-        fresh,_=featured(sport,KEY)
+        fresh,_=cached_featured(sport,KEY)
         if fresh is not None and len(fresh):
             append_df("market_snapshots",fresh)
-
             other=current if current is not None and len(current) else pd.DataFrame()
             if len(other) and "sport" in other.columns:
                 other=other[~other["sport"].astype(str).eq(sport)]
             st.session_state.raw=pd.concat([other,fresh],ignore_index=True,sort=False) if len(other) else fresh.copy()
-
-            # Also store schedule + live scores when possible.
-            try:
-                up,_=upcoming_events(sport,KEY)
-                if len(up):
-                    upsert_upcoming_games(up)
-            except Exception:
-                pass
-            try:
-                sc,_=scores(sport,KEY)
-                if len(sc):
-                    upsert_results(sc)
-            except Exception:
-                pass
-
             cached_snapshot.clear()
             cached_team_model.clear()
             cached_market_view.clear()
-            cached_upcoming_schedule.clear()
             return True, None
-
         return False, f"No current {sport} odds were returned by The Odds API."
+    except OddsAPIQuotaError as e:
+        return False, str(e)
     except Exception as e:
         return False, str(e)
+
 
 # ---------- PAGE CONTENT ----------
 if page=="🔥 Best Bets":
@@ -1131,16 +1212,19 @@ elif page in ("🏀 NBA","🏈 NFL","⚾ MLB","🏒 NHL"):
 
     if _hydrate_error:
         st.warning(f"{sport} live feed: {_hydrate_error}")
-        if st.button(f"Force refresh {sport}", key=f"force_{sport}", type="primary", use_container_width=True):
+        _quota=get_quota_status()
+        if _quota.get("blocked"):
+            st.info("Credit Saver has disabled Force Refresh until the quota is available again. Cached lines will continue to display when available.")
+        elif st.button(f"Refresh {sport} now", key=f"force_{sport}", type="primary", use_container_width=True):
             try:
-                fresh,_=featured(sport,KEY)
+                cached_featured.clear()
+                fresh,_=cached_featured(sport,KEY)
                 if len(fresh):
                     append_df("market_snapshots",fresh)
                     other=st.session_state.raw if len(st.session_state.raw) else pd.DataFrame()
                     if len(other) and "sport" in other.columns:
                         other=other[~other.sport.astype(str).eq(sport)]
                     st.session_state.raw=pd.concat([other,fresh],ignore_index=True,sort=False) if len(other) else fresh
-                    cached_featured.clear()
                     cached_snapshot.clear()
                     cached_team_model.clear()
                     cached_market_view.clear()
@@ -1167,12 +1251,19 @@ elif page=="📅 Upcoming Games":
         "Upcoming NBA, NFL, MLB and NHL matchups are cached so the AI and Parlay Builder can prepare before game time."
     )
 
-    c1,c2=st.columns([2,1])
+    c1,c2,c3=st.columns([1.5,1.15,1])
     with c1:
         upcoming_sport=st.segmented_control(
             "League",["All","NBA","NFL","MLB","NHL"],default="All",key="upcoming_sport"
         )
     with c2:
+        upcoming_window=st.selectbox(
+            "Date range",
+            ["Today","Next 3 days","Next 7 days","Next 14 days","Next 30 days","All upcoming"],
+            index=2,
+            key="upcoming_window"
+        )
+    with c3:
         if st.button("↻ Refresh upcoming schedule",use_container_width=True,disabled=not bool(KEY)):
             rows=[];errs=[]
             with st.spinner("Checking upcoming NBA, NFL, MLB and NHL schedules..."):
@@ -1205,6 +1296,7 @@ elif page=="📅 Upcoming Games":
 
     if upcoming_sport!="All" and len(upcoming):
         upcoming=upcoming[upcoming.sport.eq(upcoming_sport)]
+    upcoming=date_window(upcoming,upcoming_window,include_live_grace=True)
 
     if upcoming.empty:
         st.info("No upcoming games are cached yet. Use Refresh upcoming schedule when the API is connected.")
@@ -1217,7 +1309,15 @@ elif page=="📅 Upcoming Games":
         upcoming["Markets Ready"]=upcoming["event_id"].astype(str).apply(
             lambda x:"✅ Odds + AI ready" if x in market_ids else "🕒 Waiting for sportsbook lines"
         )
-        show=upcoming[["sport","Game Date","Game Time","Matchup","Markets Ready"]].rename(
+        _starts=pd.to_datetime(upcoming["commence_time"],utc=True,errors="coerce")
+        _now=pd.Timestamp.now(tz="UTC")
+        upcoming["Starts In"]=_starts.apply(
+            lambda t: "Today" if pd.notna(t) and t.tz_convert(APP_TIMEZONE).date()==pd.Timestamp.now(tz=APP_TIMEZONE).date()
+            else (f"{max(0,int((t-_now).total_seconds()//86400))}d" if pd.notna(t) else "TBA")
+        )
+        upcoming["_sort_time"]=_starts
+        upcoming=upcoming.sort_values(["_sort_time","sport","away_team","home_team"],ascending=True,na_position="last")
+        show=upcoming[["sport","Game Date","Game Time","Starts In","Matchup","Markets Ready"]].rename(
             columns={"sport":"League"}
         )
         st.dataframe(show,use_container_width=True,hide_index=True,height=560)
@@ -1432,39 +1532,95 @@ elif page=="🔎 Prop Scanner":
         with st.expander("Open full prop table"):
             st.dataframe(z[["player_name","market","side","point","best_price","best_book",
                             "Model %","Edge %","EV %","games_used","recent_average",
-                            "confidence","away_team","home_team"]].sort_values(["AI Probability %","Edge %"],ascending=False),
+                            "confidence","away_team","home_team"]].sort_values(["Model %","Edge %"],ascending=False),
                          use_container_width=True,hide_index=True,height=600)
         st.download_button("Download filtered prop board",z.to_csv(index=False).encode(),
                            "wolfsports_prop_board.csv","text/csv")
 
 elif page=="🧾 Parlay Builder":
-    top_header("Parlay Builder","Build NBA, NFL, MLB and NHL parlays from upcoming games with real sportsbook lines.")
+    top_header("Parlay Builder","Build cleaner parlays from the nearest upcoming games, with league and bet-type control.")
     st.markdown('<div class="section-card">',unsafe_allow_html=True)
+
+    f1,f2,f3=st.columns([1.35,1.35,1.0])
+    with f1:
+        parlay_sports=st.multiselect(
+            "Leagues to include",
+            ["NBA","NFL","MLB","NHL"],
+            default=["NBA","NFL","MLB","NHL"],
+            key="parlay_sports",
+            help="Pick one league or combine leagues, for example NBA + NFL."
+        )
+    with f2:
+        parlay_markets=st.multiselect(
+            "Bet types",
+            ["Moneyline","Spread","Total","Player Props"],
+            default=["Moneyline","Spread","Total"],
+            key="parlay_markets"
+        )
+    with f3:
+        parlay_window=st.selectbox(
+            "Game dates",
+            ["Today","Next 3 days","Next 7 days","Next 14 days","Next 30 days","All upcoming"],
+            index=2,
+            key="parlay_window",
+            help="Defaults to the next 7 days so games months away do not crowd the builder."
+        )
+
     c1,c2,c3,c4=st.columns(4)
     legs=c1.selectbox("Legs",SIZES,index=2)
     mode=c2.selectbox("Strategy",["Highest Chance","Best Value","Longshot"])
-    minp=c3.slider("Minimum leg probability",50,75,55,key="parlayp")/100
-    mine=c4.slider("Minimum model edge %",-5,15,-1,key="parlaye")/100
-    c5,c6=st.columns(2)
-    include_props=c5.toggle("Include player props",True)
-    same=c6.toggle("Allow multiple legs from same game",False)
+    minp=c3.slider("Minimum leg probability",50,80,58,key="parlayp")/100
+    mine=c4.slider("Minimum model edge %",-5,15,0,key="parlaye")/100
+
+    c5,c6,c7=st.columns(3)
+    include_props=c5.toggle("Include player props","Player Props" in parlay_markets,disabled="Player Props" not in parlay_markets)
+    same=c6.toggle("Allow multiple legs from same game",False,help="Off is safer because same-game legs can be highly correlated.")
+    positive_ev_only=c7.toggle("Positive EV only",True,help="Requires estimated EV per unit to be zero or better when available.")
+
     build_it=st.button(f"Build {legs}-leg {mode} parlay",type="primary",use_container_width=True)
     st.markdown('</div>',unsafe_allow_html=True)
 
     alllegs=future_only(team)
-    if include_props and len(st.session_state.props):
+    if len(alllegs):
+        alllegs=date_window(alllegs,parlay_window)
+        if parlay_sports:
+            alllegs=alllegs[alllegs["sport"].astype(str).isin(parlay_sports)].copy()
+        else:
+            alllegs=alllegs.iloc[0:0].copy()
+        _team_market_set={x for x in parlay_markets if x in {"Moneyline","Spread","Total"}}
+        alllegs=alllegs[alllegs["market"].astype(str).isin(_team_market_set)].copy() if _team_market_set else alllegs.iloc[0:0].copy()
+
+    if include_props and "Player Props" in parlay_markets and len(st.session_state.props):
         _future_props=future_only(st.session_state.props)
+        _future_props=date_window(_future_props,parlay_window)
+        if parlay_sports:
+            _future_props=_future_props[_future_props["sport"].astype(str).isin(parlay_sports)].copy()
+        else:
+            _future_props=_future_props.iloc[0:0].copy()
         alllegs=pd.concat([alllegs,_future_props],ignore_index=True,sort=False) if len(alllegs) else _future_props
 
     # Parlay quality gate: never use C or Pass selections.
-    # Only A+, A and B graded opportunities are eligible for generated parlays.
     allowed_parlay_grades={"A+","A","B"}
     if len(alllegs) and "confidence" in alllegs.columns:
         alllegs=alllegs[
             alllegs["confidence"].astype(str).str.upper().isin(allowed_parlay_grades)
         ].copy()
 
-    st.caption("🛡️ Parlay quality filter: only A+, A and B confidence picks are eligible. C and Pass picks are automatically excluded.")
+    if len(alllegs) and positive_ev_only and "ev_per_unit" in alllegs.columns:
+        _ev=pd.to_numeric(alllegs["ev_per_unit"],errors="coerce")
+        alllegs=alllegs[_ev.isna() | (_ev>=0)].copy()
+
+    # Always order eligible legs by real game time for easier review.
+    alllegs=future_only(alllegs)
+
+    if len(alllegs):
+        _eligible_games=alllegs["event_id"].nunique() if "event_id" in alllegs.columns else 0
+        _eligible_leagues=", ".join(sorted(alllegs["sport"].dropna().astype(str).unique())) if "sport" in alllegs.columns else "—"
+        st.caption(f"Eligible pool: {len(alllegs)} legs across {_eligible_games} games • {_eligible_leagues} • nearest games first.")
+    else:
+        st.caption("Eligible pool: 0 legs with the current league/date/quality filters.")
+
+    st.caption("🛡️ Quality controls: A+/A/B only, C/Pass excluded, contradictory same-market legs blocked, and same-game stacking is off by default.")
 
     if build_it:
         st.session_state.parlay=build(alllegs,legs,minp,mine,mode,same)
@@ -1473,7 +1629,7 @@ elif page=="🧾 Parlay Builder":
     if r:
         p=r["legs"]
         if not r["complete"]:
-            st.warning(f"Only {len(p)} A+/A/B qualifying legs were available. WolfSportsAI will not add C-grade picks just to fill the ticket.")
+            st.warning(f"Only {len(p)} A+/A/B qualifying legs were available. WolfSportsAI will not weaken the ticket just to reach {legs} legs.")
         if len(p)>=2:
             st.markdown(f"""
             <div class="parlay-summary">
@@ -1488,9 +1644,9 @@ elif page=="🧾 Parlay Builder":
         if len(p):
             q=p.copy();q["AI Probability %"]=(q.model_prob*100).round(1);q["Edge %"]=(q.edge*100).round(1)
             cols=[c for c in ["sport","leg_type","player_name","market","selection","line",
-                              "best_price","best_book","Model %","Edge %","confidence",
-                              "away_team","home_team"] if c in q.columns]
-            st.caption("Pick names are formatted like a bet slip. Parlay legs are sorted chronologically by game start time.")
+                              "best_price","best_book","AI Probability %","Edge %","confidence",
+                              "away_team","home_team","commence_time"] if c in q.columns]
+            st.caption("Pick names are formatted like a bet slip. Legs are displayed by the nearest game date first.")
             _parlay_view=q[cols].copy()
             if len(_parlay_view):
                 _parlay_view["Pick"]=_parlay_view.apply(friendly_pick_label,axis=1)
@@ -1499,14 +1655,12 @@ elif page=="🧾 Parlay Builder":
                 _rename={
                     "best_price":"Odds",
                     "best_book":"Sportsbook",
-                    "edge":"Edge %",
                     "confidence":"Confidence",
                     "away_team":"Away",
                     "home_team":"Home"
                 }
                 _parlay_view=_parlay_view.rename(columns=_rename)
                 if "commence_time" in q.columns:
-                    # Keep a real timestamp for chronological sorting.
                     _sort_time=pd.to_datetime(q["commence_time"],utc=True,errors="coerce")
                     _parlay_view["_sort_time"]=_sort_time.values
                     _parlay_view["Game Date"]=q["commence_time"].apply(lambda x:game_datetime_parts(x)[0]).values
@@ -1516,14 +1670,14 @@ elif page=="🧾 Parlay Builder":
                         ascending=[True,True,True,True],
                         na_position="last"
                     )
-                _preferred=["sport","Pick","Bet Type","Game Date","Game Time","Odds","Sportsbook","Edge %","Confidence","Away","Home"]
+                _preferred=["sport","Pick","Bet Type","Game Date","Game Time","AI Probability %","Edge %","Odds","Sportsbook","Confidence","Away","Home"]
                 _preferred=[c for c in _preferred if c in _parlay_view.columns]
                 _parlay_view=_parlay_view[_preferred].reset_index(drop=True)
             st.dataframe(_parlay_view,use_container_width=True,hide_index=True)
             st.download_button("Download parlay sheet",_parlay_view.to_csv(index=False).encode(),
                                f"wolfsports_{legs}_leg_parlay.csv","text/csv")
     else:
-        st.info("Choose your settings and build a parlay sheet.")
+        st.info("Choose your leagues, game dates and bet types, then build a parlay sheet.")
 elif page=="🧠 Model Lab":
     top_header("Model Lab","Autopilot continuously retrains and backtests while WolfSportsAI is running.")
     st.success("AI Autopilot is automatic. You do not need to press Train or Backtest. Manual controls below are only for forcing an immediate rebuild.")
@@ -1608,6 +1762,19 @@ elif page=="⚙️ Settings":
             except Exception as e:
                 st.error(f"Could not save the API key: {e}")
                 st.info("For cloud deployment, add ODDS_API_KEY in Streamlit Secrets.")
+    st.divider()
+    st.subheader("Odds API Credit Saver")
+    _q=get_quota_status()
+    qc1,qc2,qc3=st.columns(3)
+    qc1.metric("Credits remaining", "Unknown" if _q.get("remaining") is None else int(_q.get("remaining")))
+    qc2.metric("Credits used", "Unknown" if _q.get("used") is None else int(_q.get("used")))
+    qc3.metric("Last request cost", "Unknown" if _q.get("last_cost") is None else int(_q.get("last_cost")))
+    if _q.get("blocked"):
+        st.warning("Live odds requests are paused because the quota is exhausted. WolfSportsAI will use cached sportsbook lines instead.")
+    else:
+        st.success("Credit Saver is active. Team odds use one US region and cached data is preferred before new API calls.")
+    st.caption("Team-market requests use region=us only. Live odds cache TTL: 30 minutes. Local sportsbook snapshots remain available when the API quota is unavailable.")
+
     st.divider()
     st.subheader("Autopilot")
 

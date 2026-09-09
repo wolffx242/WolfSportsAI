@@ -15,7 +15,7 @@ from database import (
     append_df, upsert_results, upsert_upcoming_games, read_sql, get_autopilot_status,
     update_autopilot_status, insert_backtest_run
 )
-from odds_api import featured, scores, upcoming_events
+from odds_api import featured, scores, upcoming_events, quota_allows_request, get_quota_status, OddsAPIQuotaError
 from historical_bootstrap import (
     bootstrap_sport, train_bootstrap_models, load_bootstrap
 )
@@ -71,23 +71,33 @@ def _record_backtest(sport, payload):
     insert_backtest_run(row)
 
 def _fetch_one_sport(sport, api_key):
-    """Fetch odds + scores for one sport. Designed to run in a worker thread."""
+    """Credit-safe fetch. Odds first; optional score/schedule calls only while quota has room."""
     result={"sport":sport,"market":None,"scores":None,"upcoming":None,"errors":[]}
+    if not quota_allows_request():
+        q=get_quota_status()
+        result["errors"].append(f"credit saver paused requests; remaining={q.get('remaining')}")
+        return result
     try:
         m,_=featured(sport,api_key)
         result["market"]=m
+    except OddsAPIQuotaError as e:
+        result["errors"].append(f"odds: {e}")
+        return result
     except Exception as e:
         result["errors"].append(f"odds: {e}")
-    try:
-        sc,_=scores(sport,api_key)
-        result["scores"]=sc
-    except Exception as e:
-        result["errors"].append(f"scores: {e}")
-    try:
-        up,_=upcoming_events(sport,api_key)
-        result["upcoming"]=up
-    except Exception as e:
-        result["errors"].append(f"schedule: {e}")
+
+    if quota_allows_request(reserve=2):
+        try:
+            sc,_=scores(sport,api_key)
+            result["scores"]=sc
+        except Exception as e:
+            result["errors"].append(f"scores: {e}")
+    if quota_allows_request(reserve=2):
+        try:
+            up,_=upcoming_events(sport,api_key)
+            result["upcoming"]=up
+        except Exception as e:
+            result["errors"].append(f"schedule: {e}")
     return result
 
 def _completed_count_safe(sport):
@@ -96,7 +106,7 @@ def _completed_count_safe(sport):
     except Exception:
         return 0
 
-def run_cycle(api_key, sports=("NBA","NFL","MLB","NHL"), refresh_minutes=5,
+def run_cycle(api_key, sports=("NBA","NFL","MLB","NHL"), refresh_minutes=30,
               retrain_hours=4, backtest_hours=12,
               bootstrap_if_missing=True):
     if not _LOCK.acquire(blocking=False):
@@ -114,25 +124,28 @@ def run_cycle(api_key, sports=("NBA","NFL","MLB","NHL"), refresh_minutes=5,
         if api_key and due(st.get("last_data_refresh"),refresh_minutes):
             before={s:_completed_count_safe(s) for s in sports}
 
-            with ThreadPoolExecutor(max_workers=min(4,max(1,len(sports)*2))) as ex:
-                futs={ex.submit(_fetch_one_sport,s,api_key):s for s in sports}
-                for fut in as_completed(futs):
-                    sport=futs[fut]
-                    try:
-                        r=fut.result()
-                        m=r.get("market")
-                        sc=r.get("scores")
-                        up=r.get("upcoming")
-                        if m is not None and len(m):
-                            append_df("market_snapshots",m)
-                        if sc is not None and len(sc):
-                            upsert_results(sc)
-                        if up is not None and len(up):
-                            upsert_upcoming_games(up)
-                        if r.get("errors"):
-                            errors.extend([f"{sport} {x}" for x in r["errors"]])
-                    except Exception as e:
-                        errors.append(f"{sport}: {e}")
+            # Sequential by design: quota state is checked between leagues so one exhausted
+            # account cannot trigger four simultaneous failed requests.
+            for sport in sports:
+                if not quota_allows_request():
+                    q=get_quota_status()
+                    errors.append(f"Credit Saver stopped refresh; remaining={q.get('remaining')}")
+                    break
+                try:
+                    r=_fetch_one_sport(sport,api_key)
+                    m=r.get("market")
+                    sc=r.get("scores")
+                    up=r.get("upcoming")
+                    if m is not None and len(m):
+                        append_df("market_snapshots",m)
+                    if sc is not None and len(sc):
+                        upsert_results(sc)
+                    if up is not None and len(up):
+                        upsert_upcoming_games(up)
+                    if r.get("errors"):
+                        errors.extend([f"{sport} {x}" for x in r["errors"]])
+                except Exception as e:
+                    errors.append(f"{sport}: {e}")
 
             after={s:_completed_count_safe(s) for s in sports}
             for s in sports:
@@ -329,7 +342,7 @@ def _loop(api_key,sports):
             pass
         _STOP.wait(60)
 
-def start_worker(api_key,sports=("NBA","NFL","MLB","NHL"),refresh_minutes=5,retrain_hours=4,backtest_hours=12):
+def start_worker(api_key,sports=("NBA","NFL","MLB","NHL"),refresh_minutes=30,retrain_hours=4,backtest_hours=12):
     """Start lightweight scheduler. Parameters retained for backward compatibility."""
     global _THREAD
     if _THREAD and _THREAD.is_alive():

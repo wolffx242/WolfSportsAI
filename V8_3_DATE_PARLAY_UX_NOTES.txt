@@ -1,0 +1,23 @@
+WolfSportsAI V8.3 - Date Priority + Parlay Control
+
+Main fixes
+- All game boards sort by true commence_time, nearest/current games first.
+- Best Bets adds a date-range filter (Today through All upcoming), default Next 7 days.
+- Upcoming Games adds the same date-range control and a Starts In column.
+- League pages sort games chronologically so a game months away cannot appear before a nearer matchup.
+- Parlay Builder can select any combination of NBA/NFL/MLB/NHL.
+- Parlay Builder can select Moneyline, Spread, Total, and/or Player Props.
+- Parlay Builder adds a game-date window, default Next 7 days.
+
+Quality/ease-of-use upgrades
+- Default minimum leg probability raised to 58%.
+- Default minimum edge raised to 0%.
+- Positive-EV-only toggle defaults ON.
+- A+/A/B quality gate remains; C/Pass picks are never used to fill a ticket.
+- Same-game stacking remains OFF by default.
+- Mutually exclusive same-market legs are blocked even if same-game legs are allowed.
+- Parlay rank score gives a small preference to nearer games when quality is similar.
+- Eligible leg/game count is shown before building.
+- Fixed Prop Scanner table sort column typo.
+
+These controls can improve discipline and reduce stale/distant/correlated selections, but no filter can guarantee winning bets.

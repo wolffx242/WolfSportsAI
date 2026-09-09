@@ -1,0 +1,18 @@
+WolfSportsAI V8.2 - Credit Saver
+
+Changes:
+- The Odds API team-market region reduced from "us,us2" to "us".
+- API quota headers are persisted in data/odds_api_quota.json:
+  x-requests-remaining
+  x-requests-used
+  x-requests-last
+- OUT_OF_USAGE_CREDITS automatically activates a persistent quota block.
+- While blocked, WolfSportsAI stops live odds calls and serves the newest cached sportsbook snapshot.
+- Opening MLB/NHL pages no longer repeatedly triggers live API calls.
+- League pages load local cache first.
+- Live odds cache increased to 30 minutes.
+- Local snapshot cache increased to 5 minutes.
+- Scheduled refresh is sequential so a low/exhausted quota cannot trigger four simultaneous failed calls.
+- Score/schedule calls are skipped when quota room is low.
+- Settings now includes an Odds API Credit Saver status panel.
+- MLB/NHL/NBA/NFL markets remain enabled.
