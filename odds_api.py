@@ -49,7 +49,19 @@ def _save_quota(headers=None, blocked=None, message=None):
 def quota_allows_request(reserve=3):
     q=get_quota_status()
     if q.get("blocked"):
-        return False
+        # Quotas reset monthly. Do not leave the app permanently locked after a prior 401.
+        # Once the calendar month changes, allow one normal request to re-check the provider.
+        try:
+            updated=datetime.fromisoformat(str(q.get("updated_at") or "").replace("Z","+00:00"))
+            now=datetime.now(timezone.utc)
+            if (updated.year,updated.month)!=(now.year,now.month):
+                q["blocked"]=False
+                q["message"]="Monthly quota block cleared for recheck."
+                QUOTA_FILE.write_text(json.dumps(q,indent=2),encoding="utf-8")
+            else:
+                return False
+        except Exception:
+            return False
     remaining=q.get("remaining")
     return remaining is None or int(remaining) > int(reserve)
 

@@ -1,0 +1,8 @@
+WolfSportsAI V8.3.1 Hotfix
+
+Fixed Streamlit Cloud crash:
+- app.py now imports get_quota_status, quota_allows_request, and OddsAPIQuotaError from odds_api.py.
+- This fixes NameError at refresh() line ~422.
+- Also prevents a previous OUT_OF_USAGE_CREDITS block from remaining permanently locked after the calendar month changes.
+
+All V8.3 date sorting, parlay league filters, market filters, quality filters and Credit Saver features are retained.

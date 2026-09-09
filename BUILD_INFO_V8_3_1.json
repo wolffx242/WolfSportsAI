@@ -1,0 +1,28 @@
+{
+  "compile": {
+    "analytics.py": "OK",
+    "app.py": "OK",
+    "autopilot.py": "OK",
+    "database.py": "OK",
+    "game_center.py": "OK",
+    "historical_bootstrap.py": "OK",
+    "odds_api.py": "OK",
+    "parlay.py": "OK",
+    "stats_sources.py": "OK",
+    "streamlit_app.py": "OK",
+    "team_models.py": "OK"
+  },
+  "contract": {
+    "get_quota_status_callable": true,
+    "quota_allows_request_callable": true,
+    "OddsAPIQuotaError_exception": true
+  },
+  "checks": {
+    "quota_import_present": true,
+    "quota_call_present": true,
+    "quota_status_present": true,
+    "exception_handler_present": true,
+    "date_filters_retained": true,
+    "parlay_league_filter_retained": true
+  }
+}

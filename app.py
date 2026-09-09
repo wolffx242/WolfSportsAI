@@ -9,7 +9,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 from database import init_db,append_df,upsert_results,upsert_upcoming_games,read_sql,count
-from odds_api import featured,scores,events,event_props,upcoming_events
+from odds_api import featured,scores,events,event_props,upcoming_events,get_quota_status,quota_allows_request,OddsAPIQuotaError
 from analytics import team_consensus,prop_consensus,perf_prob,blend,enrich
 from stats_sources import stat_series
 from parlay import build,SIZES
